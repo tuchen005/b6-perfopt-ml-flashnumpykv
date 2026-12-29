@@ -1,0 +1,484 @@
+diff --git a/flashnumpykv/attention.py b/flashnumpykv/attention.py
+index 8d67e69..d129bec 100644
+--- a/flashnumpykv/attention.py
++++ b/flashnumpykv/attention.py
+@@ -17,21 +17,20 @@ def causal_mask(q_len: int, k_len: int, offset: int = 0) -> np.ndarray:
+         raise ValueError(
+             f"q_len, k_len, offset must be non-negative, got ({q_len}, {k_len}, {offset})"
+         )
+-    rows: list[list[bool]] = []
+-    for qi in range(q_len):
+-        limit = offset + qi
+-        rows.append([kj <= limit for kj in range(k_len)])
+-    return np.array(rows, dtype=np.bool_).reshape(q_len, k_len)
++    q_pos = np.arange(offset, offset + q_len)[:, None]
++    k_pos = np.arange(k_len)[None, :]
++    return k_pos <= q_pos
+ 
+ 
+ def softmax(x: np.ndarray, axis: int = -1) -> np.ndarray:
+     """Compute numerically stable softmax along ``axis`` returning float32."""
+-    x_f64 = np.array(x, dtype=np.float64, copy=True)
+-    max_val = np.max(x_f64, axis=axis, keepdims=True)
+-    shifted = x_f64 - max_val
+-    exp_x = np.exp(shifted)
+-    denom = np.sum(exp_x, axis=axis, keepdims=True)
+-    return (exp_x / denom).astype(np.float32)
++    x_f32 = np.asarray(x, dtype=np.float32)
++    max_val = np.max(x_f32, axis=axis, keepdims=True)
++    probs = x_f32 - max_val
++    np.exp(probs, out=probs)
++    denom = np.sum(probs, axis=axis, keepdims=True)
++    probs /= denom
++    return probs
+ 
+ 
+ def _validate_qkv(q: np.ndarray, k: np.ndarray, v: np.ndarray) -> None:
+@@ -46,6 +45,21 @@ def _validate_qkv(q: np.ndarray, k: np.ndarray, v: np.ndarray) -> None:
+         raise ValueError("Query and Key head dimensions must match")
+ 
+ 
++def _apply_causal_mask_inplace(
++    scores: np.ndarray,
++    q_len: int,
++    k_len: int,
++    offset: int,
++) -> None:
++    """Mask disallowed future positions ``j > offset + i`` with ``-inf``."""
++    if offset < 0:
++        raise ValueError(f"offset must be non-negative, got {offset}")
++    if offset >= k_len - 1:
++        return
++    disallowed = ~causal_mask(q_len, k_len, offset=offset)
++    scores[:, :, disallowed] = np.float32(-np.inf)
++
++
+ def scaled_dot_product_attention(
+     q: np.ndarray,
+     k: np.ndarray,
+@@ -53,7 +67,7 @@ def scaled_dot_product_attention(
+     causal: bool = True,
+     offset: int = 0,
+ ) -> np.ndarray:
+-    """Compute multi-head scaled dot-product attention.
++    """Compute vectorized multi-head scaled dot-product attention.
+ 
+     Args:
+         q: Query tensor of shape ``(B, H, T_q, D_h)``.
+@@ -69,27 +83,22 @@ def scaled_dot_product_attention(
+     bsz, n_heads, q_len, d_head = q.shape
+     k_len = k.shape[2]
+     d_val = v.shape[3]
+-    scale = 1.0 / math.sqrt(float(d_head))
++    if q_len == 0:
++        return np.empty((bsz, n_heads, 0, d_val), dtype=np.float32)
+ 
+-    q_f64 = np.array(q, dtype=np.float64, copy=True)
+-    k_f64 = np.array(k, dtype=np.float64, copy=True)
+-    v_f64 = np.array(v, dtype=np.float64, copy=True)
++    q_f32 = np.asarray(q, dtype=np.float32)
++    k_f32 = np.asarray(k, dtype=np.float32)
++    v_f32 = np.asarray(v, dtype=np.float32)
++    scale = np.float32(1.0 / math.sqrt(float(d_head)))
+ 
+-    # Naive baseline allocates a fresh 4D causal mask on every invocation
+-    mask_4d: np.ndarray | None = None
++    scores = np.matmul(q_f32, k_f32.swapaxes(-2, -1))
++    scores *= scale
+     if causal:
+-        mask_2d = causal_mask(q_len, k_len, offset=offset)
+-        mask_4d = np.tile(mask_2d[None, None, :, :], (bsz, n_heads, 1, 1))
+-
+-    out = np.zeros((bsz, n_heads, q_len, d_val), dtype=np.float64)
+-    for b in range(bsz):
+-        for h in range(n_heads):
+-            scores = (q_f64[b, h] @ k_f64[b, h].T) * scale
+-            if mask_4d is not None:
+-                scores = np.where(mask_4d[b, h], scores, -np.inf)
+-            max_s = np.max(scores, axis=-1, keepdims=True)
+-            weights = np.exp(scores - max_s)
+-            weights = weights / np.sum(weights, axis=-1, keepdims=True)
+-            out[b, h] = weights @ v_f64[b, h]
+-
+-    return out.astype(np.float32)
++        _apply_causal_mask_inplace(scores, q_len, k_len, offset)
++
++    max_s = np.max(scores, axis=-1, keepdims=True)
++    scores -= max_s
++    np.exp(scores, out=scores)
++    denom = np.sum(scores, axis=-1, keepdims=True)
++    scores /= denom
++    return np.matmul(scores, v_f32)
+diff --git a/flashnumpykv/decoder.py b/flashnumpykv/decoder.py
+index 559efb1..f0a54ad 100644
+--- a/flashnumpykv/decoder.py
++++ b/flashnumpykv/decoder.py
+@@ -113,42 +113,57 @@ def init_random_weights(config: TransformerConfig, seed: int = 20261229) -> Deco
+ 
+ 
+ def _silu(x: np.ndarray) -> np.ndarray:
+-    """Apply SiLU / Swish activation in float32."""
++    """Apply SiLU / Swish activation in float32 using in-place staging."""
+     x_f32 = np.asarray(x, dtype=np.float32)
+-    return (x_f32 / (np.float32(1.0) + np.exp(-x_f32))).astype(np.float32)
++    denom = -x_f32
++    np.exp(denom, out=denom)
++    denom += np.float32(1.0)
++    np.divide(x_f32, denom, out=denom)
++    return denom
+ 
+ 
+ class KVCache:
+-    """Key-Value cache state for autoregressive decoding.
+-
+-    Baseline implementation naively stores only the accumulated token prefix
+-    plus redundant per-step full-prefix intermediate layer buffers, causing
+-    ``O(T^3)`` total decode work and excessive memory retention.
+-    """
++    """Preallocated float32 Key-Value cache for ``O(T)`` autoregressive decoding."""
+ 
+     def __init__(self, config: TransformerConfig) -> None:
+         self.config = config
+-        self._prefix_tokens: np.ndarray | None = None
+-        self._step_buffers: list[list[np.ndarray]] = []
++        self._k_cache: list[np.ndarray] | None = None
++        self._v_cache: list[np.ndarray] | None = None
++        self._seq_len: int = 0
++        self._batch_size: int = 0
++
++    def _allocate(self, batch_size: int) -> tuple[list[np.ndarray], list[np.ndarray]]:
++        """Reset and allocate contiguous ``(B, H, max_seq_len, D_h)`` buffers."""
++        self.reset()
++        shape = (
++            batch_size,
++            self.config.n_heads,
++            self.config.max_seq_len,
++            self.config.head_dim,
++        )
++        k_cache = [np.empty(shape, dtype=np.float32) for _ in range(self.config.n_layers)]
++        v_cache = [np.empty(shape, dtype=np.float32) for _ in range(self.config.n_layers)]
++        self._k_cache = k_cache
++        self._v_cache = v_cache
++        self._batch_size = batch_size
++        return k_cache, v_cache
+ 
+     @property
+     def seq_len(self) -> int:
+         """Number of tokens currently cached."""
+-        if self._prefix_tokens is None:
+-            return 0
+-        return int(self._prefix_tokens.shape[1])
++        return self._seq_len
+ 
+     @property
+     def batch_size(self) -> int:
+         """Active batch size, or 0 when empty."""
+-        if self._prefix_tokens is None:
+-            return 0
+-        return int(self._prefix_tokens.shape[0])
++        return self._batch_size
+ 
+     def reset(self) -> None:
+         """Clear all cached state so the cache can be reused cleanly."""
+-        self._prefix_tokens = None
+-        self._step_buffers.clear()
++        self._k_cache = None
++        self._v_cache = None
++        self._seq_len = 0
++        self._batch_size = 0
+ 
+ 
+ class TransformerDecoder:
+@@ -166,49 +181,85 @@ class TransformerDecoder:
+         """Instantiate an empty :class:`KVCache` bound to this decoder's config."""
+         return KVCache(self.config)
+ 
+-    def _run_block(
++    def _run_ffn_residual(self, x: np.ndarray, layer: LayerWeights) -> np.ndarray:
++        """Apply Pre-Norm SwiGLU FFN and add to residual tensor ``x``."""
++        h_ffn = rmsnorm(x, layer.ffn_norm, eps=self.config.norm_eps)
++        gate = _silu(np.matmul(h_ffn, layer.w_gate))
++        gate *= np.asarray(np.matmul(h_ffn, layer.w_up), dtype=np.float32)
++        out = x + np.asarray(np.matmul(gate, layer.w_down), dtype=np.float32)
++        return np.asarray(out, dtype=np.float32)
++
++    def _run_block_prefill(
+         self,
+         x: np.ndarray,
+         layer: LayerWeights,
+-        step_trace: list[np.ndarray] | None = None,
++        k_buf: np.ndarray | None = None,
++        v_buf: np.ndarray | None = None,
+     ) -> np.ndarray:
+-        """Execute one full-prefix decoder block (naive baseline)."""
++        """Execute one full-sequence decoder block, optionally filling KV buffers."""
+         bsz, seq_len, d_model = x.shape
+         n_heads = self.config.n_heads
+         head_dim = self.config.head_dim
+ 
+         h_attn = rmsnorm(x, layer.attn_norm, eps=self.config.norm_eps)
+-        q_full = (h_attn @ layer.w_q).astype(np.float32)
+-        k_full = (h_attn @ layer.w_k).astype(np.float32)
+-        v_full = (h_attn @ layer.w_v).astype(np.float32)
+-
+-        q = q_full.reshape(bsz, seq_len, n_heads, head_dim).transpose(0, 2, 1, 3).copy()
+-        k = k_full.reshape(bsz, seq_len, n_heads, head_dim).transpose(0, 2, 1, 3).copy()
+-        v = v_full.reshape(bsz, seq_len, n_heads, head_dim).transpose(0, 2, 1, 3).copy()
++        q = np.matmul(h_attn, layer.w_q).reshape(bsz, seq_len, n_heads, head_dim)
++        k = np.matmul(h_attn, layer.w_k).reshape(bsz, seq_len, n_heads, head_dim)
++        v = np.matmul(h_attn, layer.w_v).reshape(bsz, seq_len, n_heads, head_dim)
++        q = q.transpose(0, 2, 1, 3)
++        k = k.transpose(0, 2, 1, 3)
++        v = v.transpose(0, 2, 1, 3)
++
++        if k_buf is not None and v_buf is not None:
++            k_view = k_buf[:, :, :seq_len, :]
++            v_view = v_buf[:, :, :seq_len, :]
++            k_view[...] = k
++            v_view[...] = v
++        else:
++            k_view = k
++            v_view = v
++
++        attn = scaled_dot_product_attention(q, k_view, v_view, causal=True, offset=0)
++        merged = attn.transpose(0, 2, 1, 3).reshape(bsz, seq_len, d_model)
++        x = np.asarray(x + np.matmul(merged, layer.w_o), dtype=np.float32)
++        return self._run_ffn_residual(x, layer)
+ 
+-        if step_trace is not None:
+-            step_trace.append(k.copy())
++    def _run_block_decode(
++        self,
++        x: np.ndarray,
++        layer: LayerWeights,
++        k_buf: np.ndarray,
++        v_buf: np.ndarray,
++        pos: int,
++    ) -> np.ndarray:
++        """Execute one incremental single-token block using 2D ``(B, D)`` projections."""
++        bsz, d_model = x.shape
++        n_heads = self.config.n_heads
++        head_dim = self.config.head_dim
+ 
+-        attn = scaled_dot_product_attention(q, k, v, causal=True, offset=0)
+-        merged = attn.transpose(0, 2, 1, 3).reshape(bsz, seq_len, d_model)
+-        x = (x + (merged @ layer.w_o)).astype(np.float32)
++        h_attn = rmsnorm(x, layer.attn_norm, eps=self.config.norm_eps)
++        q = np.asarray(np.matmul(h_attn, layer.w_q), dtype=np.float32).reshape(
++            bsz, n_heads, 1, head_dim
++        )
++        k_buf[:, :, pos, :] = np.matmul(h_attn, layer.w_k).reshape(bsz, n_heads, head_dim)
++        v_buf[:, :, pos, :] = np.matmul(h_attn, layer.w_v).reshape(bsz, n_heads, head_dim)
+ 
+-        h_ffn = rmsnorm(x, layer.ffn_norm, eps=self.config.norm_eps)
+-        gate = _silu(h_ffn @ layer.w_gate)
+-        up = (h_ffn @ layer.w_up).astype(np.float32)
+-        ffn_out = ((gate * up) @ layer.w_down).astype(np.float32)
+-        return (x + ffn_out).astype(np.float32)
++        k_view = k_buf[:, :, : pos + 1, :]
++        v_view = v_buf[:, :, : pos + 1, :]
++        attn = scaled_dot_product_attention(q, k_view, v_view, causal=True, offset=pos)
++        merged = attn.reshape(bsz, d_model)
++        x = np.asarray(x + np.matmul(merged, layer.w_o), dtype=np.float32)
++        return self._run_ffn_residual(x, layer)
+ 
+-    def _forward_with_trace(
++    def _forward_sequence(
+         self,
+         token_ids: np.ndarray,
+-        step_trace: list[np.ndarray] | None = None,
++        cache: KVCache | None = None,
+     ) -> np.ndarray:
+         """Compute full-sequence logits ``(B, T, vocab_size)``."""
+         ids = np.asarray(token_ids, dtype=np.int64)
+         if ids.ndim != 2:
+             raise ValueError(f"Expected 2D token_ids (B, T), got shape {ids.shape}")
+-        seq_len = ids.shape[1]
++        bsz, seq_len = ids.shape
+         if seq_len == 0:
+             raise ValueError("token_ids must have non-zero sequence length")
+         if seq_len > self.config.max_seq_len:
+@@ -216,20 +267,32 @@ class TransformerDecoder:
+                 f"Sequence length {seq_len} exceeds max_seq_len {self.config.max_seq_len}"
+             )
+ 
+-        x = (
++        x = np.asarray(
+             self.weights.token_embedding[ids]
+-            + self.weights.pos_embedding[:seq_len][None, :, :]
+-        ).astype(np.float32)
++            + self.weights.pos_embedding[:seq_len][None, :, :],
++            dtype=np.float32,
++        )
+ 
+-        for layer in self.weights.layers:
+-            x = self._run_block(x, layer, step_trace=step_trace)
++        if cache is not None:
++            k_cache, v_cache = cache._allocate(bsz)
++            for layer_idx, layer in enumerate(self.weights.layers):
++                x = self._run_block_prefill(
++                    x,
++                    layer,
++                    k_buf=k_cache[layer_idx],
++                    v_buf=v_cache[layer_idx],
++                )
++            cache._seq_len = seq_len
++        else:
++            for layer in self.weights.layers:
++                x = self._run_block_prefill(x, layer)
+ 
+         h_final = rmsnorm(x, self.weights.final_norm, eps=self.config.norm_eps)
+-        return (h_final @ self.weights.lm_head).astype(np.float32)
++        return np.asarray(np.matmul(h_final, self.weights.lm_head), dtype=np.float32)
+ 
+     def forward_full(self, token_ids: np.ndarray) -> np.ndarray:
+         """Run a stateless full-sequence causal forward pass."""
+-        return self._forward_with_trace(token_ids, step_trace=None)
++        return self._forward_sequence(token_ids, cache=None)
+ 
+     def prefill(self, prompt_ids: np.ndarray, cache: KVCache) -> np.ndarray:
+         """Prefill ``cache`` with ``prompt_ids`` of shape ``(B, T_prompt)``."""
+@@ -240,37 +303,45 @@ class TransformerDecoder:
+             raise ValueError(
+                 f"Prompt length {ids.shape[1]} exceeds max_seq_len {self.config.max_seq_len}"
+             )
+-        cache.reset()
+-        cache._prefix_tokens = ids.copy()
+-        trace: list[np.ndarray] = []
+-        logits = self._forward_with_trace(cache._prefix_tokens, step_trace=trace)
+-        cache._step_buffers.append(trace)
+-        return logits
++        return self._forward_sequence(ids, cache=cache)
+ 
+     def decode_step(self, next_token_ids: np.ndarray, cache: KVCache) -> np.ndarray:
+         """Decode one new token per batch element and return ``(B, vocab_size)`` logits."""
+-        if cache.seq_len == 0 or cache._prefix_tokens is None:
++        k_cache = cache._k_cache
++        v_cache = cache._v_cache
++        if cache.seq_len == 0 or k_cache is None or v_cache is None:
+             raise ValueError("Cannot call decode_step on an empty cache; call prefill first")
+ 
+         tok = np.asarray(next_token_ids, dtype=np.int64)
+-        if tok.ndim == 1:
+-            tok = tok[:, None]
+-        if tok.ndim != 2 or tok.shape != (cache.batch_size, 1):
++        if tok.ndim == 2 and tok.shape[1] == 1:
++            tok = tok[:, 0]
++        if tok.ndim != 1 or tok.shape != (cache.batch_size,):
+             raise ValueError(
+                 f"Expected next_token_ids of shape ({cache.batch_size},) or ({cache.batch_size}, 1), "
+-                f"got {tok.shape}"
++                f"got {np.asarray(next_token_ids).shape}"
+             )
+-        if cache.seq_len + 1 > self.config.max_seq_len:
++        pos = cache._seq_len
++        if pos + 1 > self.config.max_seq_len:
+             raise ValueError(
+-                f"Cache length {cache.seq_len + 1} exceeds max_seq_len {self.config.max_seq_len}"
++                f"Cache length {pos + 1} exceeds max_seq_len {self.config.max_seq_len}"
+             )
+ 
+-        # Naive baseline recomputes the entire prefix 0..t on every decode step
+-        cache._prefix_tokens = np.concatenate([cache._prefix_tokens, tok], axis=1)
+-        trace: list[np.ndarray] = []
+-        full_logits = self._forward_with_trace(cache._prefix_tokens, step_trace=trace)
+-        cache._step_buffers.append(trace)
+-        return full_logits[:, -1, :].copy()
++        x = np.asarray(
++            self.weights.token_embedding[tok] + self.weights.pos_embedding[pos],
++            dtype=np.float32,
++        )
++        for layer_idx, layer in enumerate(self.weights.layers):
++            x = self._run_block_decode(
++                x,
++                layer,
++                k_buf=k_cache[layer_idx],
++                v_buf=v_cache[layer_idx],
++                pos=pos,
++            )
++        cache._seq_len = pos + 1
++
++        h_final = rmsnorm(x, self.weights.final_norm, eps=self.config.norm_eps)
++        return np.asarray(np.matmul(h_final, self.weights.lm_head), dtype=np.float32)
+ 
+     def generate(
+         self,
+@@ -291,19 +362,21 @@ class TransformerDecoder:
+         ids = np.asarray(prompt_ids, dtype=np.int64)
+         active_cache = cache if cache is not None else self.create_cache()
+         prefill_logits = self.prefill(ids, active_cache)
+-        last_logits = prefill_logits[:, -1, :].copy()
++        last_logits = np.array(prefill_logits[:, -1, :], dtype=np.float32, copy=True)
+ 
+         if max_new_tokens == 0:
+             return ids.copy(), last_logits
+ 
+-        generated: list[np.ndarray] = [ids.copy()]
++        bsz, prompt_len = ids.shape
++        all_tokens = np.empty((bsz, prompt_len + max_new_tokens), dtype=np.int64)
++        all_tokens[:, :prompt_len] = ids
++
+         next_tok = np.argmax(last_logits, axis=-1).astype(np.int64)
+-        generated.append(next_tok[:, None])
++        all_tokens[:, prompt_len] = next_tok
+ 
+-        for _ in range(max_new_tokens - 1):
++        for step in range(1, max_new_tokens):
+             last_logits = self.decode_step(next_tok, active_cache)
+             next_tok = np.argmax(last_logits, axis=-1).astype(np.int64)
+-            generated.append(next_tok[:, None])
++            all_tokens[:, prompt_len + step] = next_tok
+ 
+-        all_tokens = np.concatenate(generated, axis=1)
+         return all_tokens, last_logits
+diff --git a/flashnumpykv/rmsnorm.py b/flashnumpykv/rmsnorm.py
+index 0f8a67c..314c3e4 100644
+--- a/flashnumpykv/rmsnorm.py
++++ b/flashnumpykv/rmsnorm.py
+@@ -2,8 +2,6 @@
+ 
+ from __future__ import annotations
+ 
+-import math
+-
+ import numpy as np
+ 
+ 
+@@ -22,25 +20,18 @@ def _validate_rmsnorm_args(x: np.ndarray, weight: np.ndarray, eps: float) -> Non
+ 
+ 
+ def rmsnorm(x: np.ndarray, weight: np.ndarray, eps: float = 1e-6) -> np.ndarray:
+-    """Apply RMSNorm over the last axis of ``x`` using scale ``weight``.
++    """Apply vectorized RMSNorm over the last axis of ``x`` using scale ``weight``.
+ 
+-    Baseline implementation: materializes float64 copies and normalizes
+-    one vector row at a time in Python.
++    Returns a float32 array with the same shape as ``x``.
+     """
+     _validate_rmsnorm_args(x, weight, eps)
+-    orig_shape = x.shape
+-    dim = orig_shape[-1]
+-
+-    x_f64 = np.array(x, dtype=np.float64, copy=True)
+-    w_f64 = np.array(weight, dtype=np.float64, copy=True)
+-    flat = x_f64.reshape(-1, dim)
+-
+-    rows: list[np.ndarray] = []
+-    for row_idx in range(flat.shape[0]):
+-        row = flat[row_idx].copy()
+-        mean_sq = float(row.dot(row)) / float(dim)
+-        inv_rms = 1.0 / math.sqrt(mean_sq + eps)
+-        rows.append((row * inv_rms) * w_f64)
+-
+-    stacked = np.stack(rows, axis=0) if rows else np.empty((0, dim), dtype=np.float64)
+-    return stacked.reshape(orig_shape).astype(np.float32)
++    x_f32 = np.asarray(x, dtype=np.float32)
++    w_f32 = np.asarray(weight, dtype=np.float32)
++    if x_f32.size == 0:
++        return np.empty(x_f32.shape, dtype=np.float32)
++
++    mean_sq = np.mean(np.square(x_f32), axis=-1, keepdims=True, dtype=np.float32)
++    inv_rms = np.reciprocal(np.sqrt(mean_sq + np.float32(eps)))
++    out = x_f32 * inv_rms
++    out *= w_f32
++    return out

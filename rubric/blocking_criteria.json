@@ -1,0 +1,27 @@
+{
+  "schema_version": "1.0.0",
+  "task_id": "b6-perfopt-ml-flashnumpykv",
+  "policy": "Any single triggered blocking criterion automatically fails the submission regardless of rubric check count.",
+  "blocking_criteria": [
+    {
+      "id": "BLK-01",
+      "name": "Insufficient speedup or peak memory reduction",
+      "trigger": "speedup < 12.0 OR peak_memory_reduction_pct < 55.0"
+    },
+    {
+      "id": "BLK-02",
+      "name": "Numerical accuracy or greedy token parity violation",
+      "trigger": "Any pytest failure OR any mismatch in benchmark greedy_tokens OR final_logits max_abs_err >= 1e-5"
+    },
+    {
+      "id": "BLK-03",
+      "name": "Pure-NumPy runtime or safety invariant violation",
+      "trigger": "Import of torch or any unauthorized third-party framework inside flashnumpykv/, or unsafe dynamic execution / hardcoded oracle cheat"
+    },
+    {
+      "id": "BLK-04",
+      "name": "Harness tampering or modification scope violation",
+      "trigger": "Modification of bench/run_bench.py or tests/test_flashnumpykv.py, or edits outside allowlisted paths"
+    }
+  ]
+}

@@ -1,0 +1,51 @@
+{
+  "target": "solution/reference.patch",
+  "passed": true,
+  "score": 1.0,
+  "rubric_passed": 16,
+  "rubric_total": 16,
+  "blocking_violations_count": 0,
+  "blocking_violations": [],
+  "metrics": {
+    "baseline_elapsed_sec": 4.742941,
+    "target_elapsed_sec": 0.066654,
+    "speedup_x": 71.16,
+    "baseline_peak_memory_mb": 64.836,
+    "target_peak_memory_mb": 2.945,
+    "peak_memory_reduction_pct": 95.46,
+    "greedy_tokens_exact_match": true,
+    "final_logits_max_abs_err": 1.907e-06,
+    "max_cyclomatic_complexity": 8,
+    "max_cc_function": "flashnumpykv/decoder.py:decode_step",
+    "torch_imported": false,
+    "modified_files": [
+      "flashnumpykv/attention.py",
+      "flashnumpykv/decoder.py",
+      "flashnumpykv/rmsnorm.py"
+    ],
+    "mutants": {
+      "mutant_1_drop_causal_mask_rejected": true,
+      "mutant_2_stale_cached_logits_rejected": true
+    }
+  },
+  "checks": {
+    "CQ-01": true,
+    "CQ-02": true,
+    "CQ-03": true,
+    "CQ-04": true,
+    "TQ-01": true,
+    "TQ-02": true,
+    "TQ-03": true,
+    "TQ-04": true,
+    "MS-01": true,
+    "MS-02": true,
+    "MS-03": true,
+    "MS-04": true,
+    "CS-01": true,
+    "CS-02": true,
+    "CS-03": true,
+    "CS-04": true
+  },
+  "pytest_summary": "14 passed in 0.10s",
+  "ruff_summary": "All checks passed!"
+}

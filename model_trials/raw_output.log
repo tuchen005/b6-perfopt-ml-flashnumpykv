@@ -1,0 +1,20 @@
+=== BLIND FRONTIER MODEL TRIAL LOG ===
+Model: gemini-pro (Antigravity isolated blind subagent 108ca103-9938-41f4-992c-c7f1db922573)
+Timestamp (UTC): 2026-12-29T13:59:59Z
+Isolation: Executed exclusively inside clean baseline copy containing instruction.md + environment/repo/ (zero access to solution/, rubric/, or grading scripts).
+
+--- MODEL RESPONSE ---
+Completed the pure-NumPy optimization inside `_blind_trial_22668` (working-tree edits left uncommitted, LF line endings verified, only `flashnumpykv/{rmsnorm,attention,decoder}.py` modified).
+
+### Summary of Changes
+- `flashnumpykv/rmsnorm.py`: Replaced per-row Python loop and full float64 copies with vectorized float32 RMSNorm (`np.mean(np.square(x_f32), axis=-1, keepdims=True, dtype=np.float32)` + `np.reciprocal(np.sqrt(...))` + in-place scale multiplication), zero-copy when input is already float32.
+- `flashnumpykv/attention.py`: Vectorized `causal_mask(q_len, k_len, offset)` using broadcasted `np.arange`; converted `softmax` to float32 in-place exp/norm; vectorized `scaled_dot_product_attention` with batched `np.matmul`, zero-copy `.swapaxes(-2, -1)`, and 2D in-place causal masking.
+- `flashnumpykv/decoder.py`: Replaced `KVCache` token-prefix list and per-step full-prefix recomputation with lazily allocated contiguous float32 `(B, H, max_seq_len, D_h)` per-layer K/V buffers; added `_run_block_prefill`, `_run_block_decode` (incremental O(T) decode), `_run_ffn_residual`, `_silu`; preallocated `all_tokens` inside `generate()`; no derived weights cached so in-place weight mutations are always respected.
+
+### Model Self-Check Output
+- `pytest -q`: 14 passed in 0.08s
+- `ruff check flashnumpykv tests`: All checks passed!
+- `ruff check --select C901 --config "lint.mccabe.max-complexity=10" flashnumpykv tests`: All checks passed!
+- Baseline (`bench/run_bench.py`): 4.745339s, 67,985,913 bytes (64.836 MB)
+- Optimized (`bench/run_bench.py`): 0.076845s (61.75x speedup), 2,956,672 bytes (2.82 MB, 95.65% memory reduction)
+- Greedy token parity: 100% identical; final_logits max_abs_err: 2.400e-06 (< 1e-5)

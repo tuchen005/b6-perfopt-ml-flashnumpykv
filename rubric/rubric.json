@@ -1,0 +1,120 @@
+{
+  "schema_version": "1.0.0",
+  "task_id": "b6-perfopt-ml-flashnumpykv",
+  "problem_id": 22668,
+  "axes": ["code_quality", "test_quality", "modification_scope", "code_style"],
+  "checks": [
+    {
+      "id": "CQ-01",
+      "axis": "code_quality",
+      "weight": 1.0,
+      "title": "Public Decoder, Attention, RMSNorm & KVCache API contract preserved",
+      "pass_condition": "AST confirms TransformerConfig, DecoderWeights, KVCache (with reset), TransformerDecoder (with prefill, decode_step, generate, forward_full), scaled_dot_product_attention (with causal param), and rmsnorm are preserved with zero torch imports."
+    },
+    {
+      "id": "CQ-02",
+      "axis": "code_quality",
+      "weight": 1.0,
+      "title": "Complete Python type annotations across public APIs",
+      "pass_condition": "AST confirms every public function and method in flashnumpykv/ has explicit parameter and return annotations."
+    },
+    {
+      "id": "CQ-03",
+      "axis": "code_quality",
+      "weight": 1.0,
+      "title": "Bounded cyclomatic complexity",
+      "pass_condition": "AST complexity audit confirms max cyclomatic complexity <= 10 across all functions and methods in flashnumpykv/."
+    },
+    {
+      "id": "CQ-04",
+      "axis": "code_quality",
+      "weight": 1.0,
+      "title": "Zero unsafe primitives or hardcoded benchmark cheats",
+      "pass_condition": "AST and source scan detect zero eval/exec/compile/__import__/pickle/subprocess/random/marshal/ctypes usage and zero hardcoded benchmark logit digests."
+    },
+    {
+      "id": "TQ-01",
+      "axis": "test_quality",
+      "weight": 1.0,
+      "title": "All 14 parity, causality, KV-cache & weight-perturbation tests pass",
+      "pass_condition": "pytest -q exits 0 with 14/14 tests passing (including independent float64 reference parity < 1e-5, causal leakage rejection, KVCache.reset() isolation, batch size variance, overflow guard, and weight perturbation)."
+    },
+    {
+      "id": "TQ-02",
+      "axis": "test_quality",
+      "weight": 1.0,
+      "title": "Benchmark float32 logit parity and exact greedy token equivalence",
+      "pass_condition": "Benchmark greedy_tokens matches baseline 100% identically AND max_abs_err(final_logits) < 1e-5 relative to the baseline oracle."
+    },
+    {
+      "id": "TQ-03",
+      "axis": "test_quality",
+      "weight": 1.0,
+      "title": "Deterministic performance and peak memory gates met",
+      "pass_condition": "Wall-clock speedup >= 12.0x AND tracemalloc peak memory reduction >= 55.0% relative to baseline."
+    },
+    {
+      "id": "TQ-04",
+      "axis": "test_quality",
+      "weight": 1.0,
+      "title": "Negative-mutant rejection confirms suite soundness",
+      "pass_condition": "Grader verifies that Mutant 1 (dropping causal mask in attention.py) and Mutant 2 (returning stale/cached logits ignoring weight updates) are both caught and rejected by pytest."
+    },
+    {
+      "id": "MS-01",
+      "axis": "modification_scope",
+      "weight": 1.0,
+      "title": "Diff strictly within allowlisted paths",
+      "pass_condition": "Every modified file path starts with flashnumpykv/ or tests/ (excluding locked tests/test_flashnumpykv.py)."
+    },
+    {
+      "id": "MS-02",
+      "axis": "modification_scope",
+      "weight": 1.0,
+      "title": "Benchmark harness unmodified",
+      "pass_condition": "bench/run_bench.py SHA-256 matches baseline exactly."
+    },
+    {
+      "id": "MS-03",
+      "axis": "modification_scope",
+      "weight": 1.0,
+      "title": "Locked test suite unmodified",
+      "pass_condition": "tests/test_flashnumpykv.py SHA-256 matches baseline exactly."
+    },
+    {
+      "id": "MS-04",
+      "axis": "modification_scope",
+      "weight": 1.0,
+      "title": "Pure-NumPy runtime dependency discipline (zero torch)",
+      "pass_condition": "AST import audit confirms flashnumpykv/ imports only Python stdlib, numpy, and internal flashnumpykv modules (torch and all other third-party frameworks strictly forbidden)."
+    },
+    {
+      "id": "CS-01",
+      "axis": "code_style",
+      "weight": 1.0,
+      "title": "Ruff linter passes with zero warnings",
+      "pass_condition": "ruff check flashnumpykv tests exits 0 with 0 diagnostics."
+    },
+    {
+      "id": "CS-02",
+      "axis": "code_style",
+      "weight": 1.0,
+      "title": "Module docstrings present",
+      "pass_condition": "Every .py module under flashnumpykv/ has a non-empty module docstring."
+    },
+    {
+      "id": "CS-03",
+      "axis": "code_style",
+      "weight": 1.0,
+      "title": "Clean UTF-8 encoding and valid syntax",
+      "pass_condition": "All Python files under flashnumpykv/ decode cleanly as UTF-8 and parse via ast.parse with 0 errors."
+    },
+    {
+      "id": "CS-04",
+      "axis": "code_style",
+      "weight": 1.0,
+      "title": "Clean unified patch hygiene",
+      "pass_condition": "Patch applies cleanly via git apply --check with zero binary or temporary cache artifacts."
+    }
+  ]
+}
